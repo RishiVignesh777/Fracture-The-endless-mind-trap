@@ -547,6 +547,11 @@ class StorageManager {
         timeattack: 0,
         chaos: 0
       },
+      ghostTrajectories: {
+        classic: null,
+        timeattack: null,
+        chaos: null
+      },
       unlockedSkins: ['cyan_spark'],
       selectedSkin: 'cyan_spark',
       unlockedAchievements: [],
@@ -558,17 +563,25 @@ class StorageManager {
         bgmVol: 65,
         controlScheme: 'wasd',
         shake: 'full',
-        particles: 'high'
+        particles: 'high',
+        ghostCore: 'on'
       }
     };
   }
 
   static load() {
     try {
+      const defaults = this.getDefaults();
       const data = localStorage.getItem(this.KEY);
-      if (!data) return this.getDefaults();
+      if (!data) return defaults;
       const parsed = JSON.parse(data);
-      return { ...this.getDefaults(), ...parsed };
+      return {
+        ...defaults,
+        ...parsed,
+        records: { ...defaults.records, ...(parsed.records || {}) },
+        ghostTrajectories: { ...defaults.ghostTrajectories, ...(parsed.ghostTrajectories || {}) },
+        settings: { ...defaults.settings, ...(parsed.settings || {}) }
+      };
     } catch (e) {
       return this.getDefaults();
     }
@@ -628,6 +641,14 @@ class FractureGame {
     this.powerups = [];
     this.particles = [];
     this.popups = [];
+
+    // Ghost Core trajectory recording & benchmark playback
+    this.currentTrajectory = [];
+    this.trajectorySampleTimer = 0;
+    this.trajectorySampleInterval = 0.1; // 10Hz sampling for compact storage
+    this.activeGhost = null;
+    this.ghostState = null;
+    this.ghostSurpassedNotified = false;
 
     // Active power-ups map: { type: remainingSeconds }
     this.activePowerups = {
@@ -1008,6 +1029,31 @@ class FractureGame {
       this.spawnFragment();
     }
 
+    // Initialize Ghost Core recording & load previous best trajectory for this mode
+    this.currentTrajectory = [];
+    this.trajectorySampleTimer = 0;
+    this.ghostSurpassedNotified = false;
+    this.recordTrajectorySample(false);
+
+    const savedGhost = (this.data.ghostTrajectories && this.data.ghostTrajectories[this.mode]) || null;
+    if (savedGhost && Array.isArray(savedGhost.frames) && savedGhost.frames.length >= 2) {
+      this.activeGhost = savedGhost;
+      const first = savedGhost.frames[0];
+      this.ghostState = {
+        x: first[1] * this.width,
+        y: first[2] * this.height,
+        angle: first[3] || 0,
+        dashing: Boolean(first[4]),
+        frameIndex: 0,
+        alpha: 1.0,
+        trail: [],
+        active: true
+      };
+    } else {
+      this.activeGhost = null;
+      this.ghostState = null;
+    }
+
     // Start Phase 1 BGM
     this.sound.startBGM(1);
     this.updateHUD();
@@ -1072,6 +1118,9 @@ class FractureGame {
 
     this.sound.playDash();
     this.triggerShake(5);
+
+    // Capture dash moment in trajectory for accurate ghost benchmark
+    this.recordTrajectorySample(true);
 
     // Burst dash particles
     this.spawnParticleBurst(this.player.x, this.player.y, 16, this.player.skin.color, 240);
@@ -1278,6 +1327,16 @@ class FractureGame {
 
     // Update Player Movement
     this.updatePlayer(dt, phase);
+
+    // Sample player trajectory for Ghost Core persistence
+    this.trajectorySampleTimer += dt;
+    if (this.trajectorySampleTimer >= this.trajectorySampleInterval) {
+      this.trajectorySampleTimer -= this.trajectorySampleInterval;
+      this.recordTrajectorySample(false);
+    }
+
+    // Update Ghost Core benchmark playback
+    this.updateGhost(dt);
 
     // Hazard Spawning intervals with gentle introductory ramp for first 20s
     const introPacing = (this.survivalTime < 20) ? 1.5 : 1.0;
@@ -1827,6 +1886,20 @@ class FractureGame {
       this.data.dailyRecord.score = Math.floor(this.score);
     }
 
+    // Finalize and store trajectory if this is a new best run (or first recorded run for mode)
+    this.recordTrajectorySample(false);
+    if (!this.data.ghostTrajectories) {
+      this.data.ghostTrajectories = { classic: null, timeattack: null, chaos: null };
+    }
+    const existingGhost = this.data.ghostTrajectories[this.mode];
+    if ((isNewBest || !existingGhost) && this.currentTrajectory.length >= 2) {
+      this.data.ghostTrajectories[this.mode] = {
+        score: Math.floor(this.score),
+        duration: Number(this.survivalTime.toFixed(2)),
+        frames: this.currentTrajectory
+      };
+    }
+
     // Check Achievements & Unlocks
     const runSummary = {
       score: this.score,
@@ -1938,6 +2011,11 @@ class FractureGame {
     // 3. Render Arena Glowing Boundaries
     this.renderArenaBorders(ctx);
 
+    // 3b. Render Translucent Ghost Core Benchmark in Background
+    if (this.state !== 'title') {
+      this.renderGhostCore(ctx);
+    }
+
     // 4. Render Collectibles (Energy Fragments & Powerups)
     this.renderCollectibles(ctx);
 
@@ -1951,6 +2029,204 @@ class FractureGame {
     if (this.player && this.state !== 'title') {
       this.renderPlayer(ctx);
     }
+
+    ctx.restore();
+  }
+
+  // ==========================================================================
+  // GHOST CORE TRAJECTORY RECORDING, PLAYBACK & RENDERING
+  // ==========================================================================
+
+  recordTrajectorySample(isDash = false) {
+    if (!this.player || !this.width || !this.height) return;
+
+    const t = Math.round(this.survivalTime * 100) / 100;
+    const nx = Math.round((this.player.x / this.width) * 10000) / 10000;
+    const ny = Math.round((this.player.y / this.height) * 10000) / 10000;
+    const angle = Math.round(this.player.facingAngle * 100) / 100;
+    const dashFlag = isDash ? 1 : 0;
+
+    // Avoid duplicate timestamp overwrite unless dash happened on same tick
+    const len = this.currentTrajectory.length;
+    if (len > 0 && this.currentTrajectory[len - 1][0] === t) {
+      this.currentTrajectory[len - 1] = [t, nx, ny, angle, dashFlag || this.currentTrajectory[len - 1][4]];
+      return;
+    }
+
+    this.currentTrajectory.push([t, nx, ny, angle, dashFlag]);
+
+    // Cap trajectory size (~6,000 samples) via 2x downsampling if a marathon run exceeds limit
+    if (this.currentTrajectory.length > 6000) {
+      const compacted = [];
+      for (let i = 0; i < this.currentTrajectory.length; i++) {
+        if (i % 2 === 0 || i === this.currentTrajectory.length - 1 || this.currentTrajectory[i][4] === 1) {
+          compacted.push(this.currentTrajectory[i]);
+        }
+      }
+      this.currentTrajectory = compacted;
+      this.trajectorySampleInterval = Math.min(0.5, this.trajectorySampleInterval * 2);
+    }
+  }
+
+  updateGhost(dt) {
+    if (!this.activeGhost || !this.ghostState || this.data.settings.ghostCore === 'off') return;
+
+    const frames = this.activeGhost.frames;
+    if (!frames || frames.length < 2) return;
+
+    const g = this.ghostState;
+    const t = this.survivalTime;
+
+    // If current run has surpassed previous best duration, gently dissolve the ghost
+    if (t > this.activeGhost.duration) {
+      g.alpha = Math.max(0, g.alpha - dt * 1.5);
+      if (!this.ghostSurpassedNotified && this.activeGhost.duration >= 3) {
+        this.ghostSurpassedNotified = true;
+        this.spawnPopup(g.x, g.y - 22, 'GHOST PACE SURPASSED!', '#a5f3fc', 1.15);
+      }
+      if (g.alpha <= 0) {
+        g.active = false;
+      }
+    } else {
+      // Advance monotonic cursor to bracket [frames[idx], frames[idx + 1]]
+      while (g.frameIndex < frames.length - 2 && frames[g.frameIndex + 1][0] <= t) {
+        g.frameIndex++;
+      }
+
+      const f0 = frames[g.frameIndex];
+      const f1 = frames[Math.min(g.frameIndex + 1, frames.length - 1)];
+      const span = f1[0] - f0[0];
+      const alpha = span > 0.0001 ? Math.max(0, Math.min(1, (t - f0[0]) / span)) : 0;
+
+      // Normalized coordinates scaled to current viewport dimensions
+      const x0 = f0[1] * this.width;
+      const y0 = f0[2] * this.height;
+      const x1 = f1[1] * this.width;
+      const y1 = f1[2] * this.height;
+
+      g.x = x0 + (x1 - x0) * alpha;
+      g.y = y0 + (y1 - y0) * alpha;
+
+      // Shortest-arc angle interpolation
+      const a0 = f0[3] || 0;
+      const a1 = f1[3] || 0;
+      let diff = ((a1 - a0 + Math.PI) % (Math.PI * 2)) - Math.PI;
+      if (diff < -Math.PI) diff += Math.PI * 2;
+      g.angle = a0 + diff * alpha;
+      g.dashing = Boolean(f0[4] || (alpha > 0.5 && f1[4]));
+    }
+
+    // Update ghost translucent trail
+    if (g.active) {
+      g.trail.unshift({ x: g.x, y: g.y, alpha: 0.7 });
+      if (g.trail.length > 12) g.trail.pop();
+    }
+    for (let i = g.trail.length - 1; i >= 0; i--) {
+      g.trail[i].alpha -= dt * 2.2;
+      if (g.trail[i].alpha <= 0) g.trail.splice(i, 1);
+    }
+  }
+
+  renderGhostCore(ctx) {
+    if (!this.ghostState || !this.ghostState.active || this.data.settings.ghostCore === 'off') return;
+    const g = this.ghostState;
+    if (g.alpha <= 0.01) return;
+
+    const radius = this.player ? this.player.radius : 14;
+    const pulse = 0.92 + Math.sin(performance.now() * 0.006) * 0.08;
+
+    ctx.save();
+
+    // 1. Faint holographic path breadcrumb trail ahead (next ~2s of best run)
+    if (this.activeGhost && this.activeGhost.frames) {
+      const frames = this.activeGhost.frames;
+      const lookaheadEnd = Math.min(frames.length - 1, g.frameIndex + 20);
+      if (lookaheadEnd > g.frameIndex) {
+        ctx.save();
+        ctx.globalAlpha = 0.14 * g.alpha;
+        ctx.strokeStyle = '#a5f3fc';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 6]);
+        ctx.beginPath();
+        ctx.moveTo(g.x, g.y);
+        for (let i = g.frameIndex + 1; i <= lookaheadEnd; i++) {
+          ctx.lineTo(frames[i][1] * this.width, frames[i][2] * this.height);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 2. Spectral ghost after-image trail
+    for (let i = 0; i < g.trail.length; i++) {
+      const t = g.trail[i];
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, t.alpha * 0.14 * g.alpha);
+      ctx.fillStyle = '#a5f3fc';
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, radius * (1 - i * 0.055), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 3. Translucent Ghost Core body
+    ctx.translate(g.x, g.y);
+    const baseOpacity = (g.dashing ? 0.46 : 0.32) * g.alpha;
+
+    // Subtle holographic outer dash pulse when dashing in recorded run
+    if (g.dashing) {
+      ctx.save();
+      ctx.globalAlpha = 0.25 * g.alpha;
+      ctx.strokeStyle = '#e0f2fe';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius + 9, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dashed translucent outer ring
+    ctx.save();
+    ctx.globalAlpha = baseOpacity;
+    ctx.strokeStyle = '#a5f3fc';
+    ctx.fillStyle = 'rgba(165, 243, 252, 0.12)';
+    ctx.lineWidth = 2;
+    ctx.shadowColor = '#67e8f9';
+    ctx.shadowBlur = 12;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Translucent inner nucleus
+    ctx.save();
+    ctx.globalAlpha = baseOpacity * 1.1;
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.38, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heading pip
+    const pipX = Math.cos(g.angle) * (radius + 5);
+    const pipY = Math.sin(g.angle) * (radius + 5);
+    ctx.beginPath();
+    ctx.arc(pipX, pipY, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Subtle benchmark label underneath
+    ctx.save();
+    ctx.globalAlpha = 0.42 * g.alpha;
+    ctx.fillStyle = '#a5f3fc';
+    ctx.font = '700 9px Orbitron, monospace';
+    ctx.textAlign = 'center';
+    const bestScoreLabel = this.activeGhost && this.activeGhost.score > 0
+      ? `GHOST · ${this.activeGhost.score.toLocaleString()}`
+      : 'GHOST';
+    ctx.fillText(bestScoreLabel, 0, radius + 16);
+    ctx.restore();
 
     ctx.restore();
   }
@@ -2666,6 +2942,7 @@ class FractureGame {
     document.getElementById('setting-control-scheme').value = s.controlScheme;
     document.getElementById('setting-shake').value = s.shake;
     document.getElementById('setting-particles').value = s.particles;
+    document.getElementById('setting-ghost-core').value = s.ghostCore || 'on';
 
     this.modalSettings.showModal();
   }
@@ -2708,6 +2985,11 @@ class FractureGame {
 
     document.getElementById('setting-particles').addEventListener('change', (e) => {
       this.data.settings.particles = e.target.value;
+      StorageManager.save(this.data);
+    });
+
+    document.getElementById('setting-ghost-core').addEventListener('change', (e) => {
+      this.data.settings.ghostCore = e.target.value;
       StorageManager.save(this.data);
     });
   }
