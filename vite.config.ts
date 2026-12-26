@@ -1,15 +1,28 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+
+const copyGameScript = () => ({
+  name: 'copy-game-script',
+  closeBundle() {
+    const src = path.resolve(import.meta.dirname, 'script.js');
+    const outDir = path.resolve(import.meta.dirname, 'dist');
+    if (fs.existsSync(src)) {
+      fs.mkdirSync(outDir, {recursive: true});
+      fs.copyFileSync(src, path.join(outDir, 'script.js'));
+    }
+  },
+});
 
 export default defineConfig(() => {
   return {
     base: '/Fracture-The-endless-mind-trap/',
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), copyGameScript()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

@@ -575,12 +575,19 @@ class StorageManager {
       const data = localStorage.getItem(this.KEY);
       if (!data) return defaults;
       const parsed = JSON.parse(data);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return defaults;
+      }
       return {
         ...defaults,
         ...parsed,
         records: { ...defaults.records, ...(parsed.records || {}) },
         ghostTrajectories: { ...defaults.ghostTrajectories, ...(parsed.ghostTrajectories || {}) },
-        settings: { ...defaults.settings, ...(parsed.settings || {}) }
+        dailyRecord: { ...defaults.dailyRecord, ...(parsed.dailyRecord || {}) },
+        settings: { ...defaults.settings, ...(parsed.settings || {}) },
+        unlockedSkins: Array.isArray(parsed.unlockedSkins) ? parsed.unlockedSkins : defaults.unlockedSkins,
+        unlockedAchievements: Array.isArray(parsed.unlockedAchievements) ? parsed.unlockedAchievements : defaults.unlockedAchievements,
+        collectedPowerups: Array.isArray(parsed.collectedPowerups) ? parsed.collectedPowerups : defaults.collectedPowerups
       };
     } catch (e) {
       return this.getDefaults();
@@ -607,9 +614,21 @@ class FractureGame {
     this.sound = new SoundEngine();
     this.data = StorageManager.load();
 
+    // Apply persisted audio volumes on startup
+    this.sound.setVolumes(
+      this.data.settings.masterVol / 100,
+      this.data.settings.sfxVol / 100,
+      this.data.settings.bgmVol / 100
+    );
+
     // Game state: 'title', 'playing', 'paused', 'gameover'
     this.state = 'title';
     this.mode = 'classic'; // 'classic', 'timeattack', 'chaos'
+    this.settingsOpenedFromPause = false;
+    this.fractureToastTimer = null;
+    this.gameOverModalTimer = null;
+    this.lastHazardSpawn = 4.0;
+    this.lastPowerupSpawn = 0;
 
     // Simulation Clock & Delta
     this.lastTime = 0;
@@ -790,6 +809,7 @@ class FractureGame {
 
       // Dash action
       if (this.state === 'playing' && (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight')) {
+        if (e.code === 'Space') e.preventDefault();
         this.triggerPlayerDash();
       }
     });
@@ -840,7 +860,10 @@ class FractureGame {
     document.getElementById('btn-open-skins').addEventListener('click', () => this.openSkinsModal());
     document.getElementById('btn-open-achievements').addEventListener('click', () => this.openAchievementsModal());
     document.getElementById('btn-open-stats').addEventListener('click', () => this.openStatsModal());
-    document.getElementById('btn-open-settings').addEventListener('click', () => this.openSettingsModal());
+    document.getElementById('btn-open-settings').addEventListener('click', () => {
+      this.settingsOpenedFromPause = false;
+      this.openSettingsModal();
+    });
 
     document.querySelectorAll('[data-close]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -848,17 +871,45 @@ class FractureGame {
         const modalId = e.currentTarget.getAttribute('data-close');
         const modal = document.getElementById(modalId);
         if (modal) modal.close();
+        if (modalId === 'modal-settings' && this.settingsOpenedFromPause && this.state === 'paused') {
+          this.settingsOpenedFromPause = false;
+          this.modalPause.showModal();
+        }
       });
     });
 
+    // Native <dialog> cancel (Escape) handling so game state stays in sync
+    this.modalPause.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      this.resumeGame();
+    });
+    this.modalSettings.addEventListener('cancel', (e) => {
+      if (this.settingsOpenedFromPause && this.state === 'paused') {
+        e.preventDefault();
+        this.modalSettings.close();
+        this.settingsOpenedFromPause = false;
+        this.modalPause.showModal();
+      }
+    });
+    this.modalGameover.addEventListener('cancel', (e) => {
+      e.preventDefault();
+    });
+
     // HUD controls
-    this.btnSoundToggle.addEventListener('click', () => this.toggleSound());
-    document.getElementById('btn-pause-toggle').addEventListener('click', () => this.pauseGame());
+    this.btnSoundToggle.addEventListener('click', (e) => {
+      this.toggleSound();
+      e.currentTarget.blur();
+    });
+    document.getElementById('btn-pause-toggle').addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      this.pauseGame();
+    });
 
     // Pause Modal actions
     document.getElementById('btn-pause-resume').addEventListener('click', () => this.resumeGame());
     document.getElementById('btn-pause-restart').addEventListener('click', () => this.startGame());
     document.getElementById('btn-pause-settings').addEventListener('click', () => {
+      this.settingsOpenedFromPause = true;
       this.modalPause.close();
       this.openSettingsModal();
     });
@@ -991,9 +1042,22 @@ class FractureGame {
     this.hitstopTimer = 0;
     this.shakeIntensity = 0;
 
-    // Reset power-ups
+    // Clear any lingering UI timers / overlays
+    if (this.fractureToastTimer) {
+      clearTimeout(this.fractureToastTimer);
+      this.fractureToastTimer = null;
+    }
+    if (this.gameOverModalTimer) {
+      clearTimeout(this.gameOverModalTimer);
+      this.gameOverModalTimer = null;
+    }
+    this.fractureToast.style.display = 'none';
+    this.settingsOpenedFromPause = false;
+
+    // Reset power-ups & spawn timers
     this.activePowerups = { shield: 1, freeze: 0, magnet: 0, multiplier: 0, overdrive: 0 }; // Start with 1 shield
     this.lastHazardSpawn = 4.0; // 4s opening grace period
+    this.lastPowerupSpawn = 0;
 
     // Spawn player at center
     const skinConfig = SKINS.find(s => s.id === this.data.selectedSkin) || SKINS[0];
@@ -1085,7 +1149,17 @@ class FractureGame {
   returnToTitle() {
     this.sound.playClick();
     this.sound.stopBGM();
-    [this.modalPause, this.modalGameover].forEach(m => m && m.close());
+    if (this.fractureToastTimer) {
+      clearTimeout(this.fractureToastTimer);
+      this.fractureToastTimer = null;
+    }
+    if (this.gameOverModalTimer) {
+      clearTimeout(this.gameOverModalTimer);
+      this.gameOverModalTimer = null;
+    }
+    this.fractureToast.style.display = 'none';
+    this.settingsOpenedFromPause = false;
+    [this.modalPause, this.modalGameover, this.modalSettings].forEach(m => m && m.close());
 
     this.state = 'title';
     document.body.dataset.state = 'title';
@@ -1342,13 +1416,13 @@ class FractureGame {
     const introPacing = (this.survivalTime < 20) ? 1.5 : 1.0;
     const spawnBaseInterval = ((this.mode === 'chaos') ? 1.4 : 2.4) * introPacing;
     const spawnRate = Math.max(0.65, (spawnBaseInterval / phase.spawnRateMult) - (this.survivalTime * 0.006));
-    if (!this.lastHazardSpawn || this.survivalTime - this.lastHazardSpawn > spawnRate) {
+    if (this.survivalTime - this.lastHazardSpawn > spawnRate) {
       this.spawnHazard();
       this.lastHazardSpawn = this.survivalTime;
     }
 
     // Power-up Spawning (approx every 18-24s)
-    if (!this.lastPowerupSpawn || this.survivalTime - this.lastPowerupSpawn > 20.0) {
+    if (this.survivalTime - this.lastPowerupSpawn > 20.0) {
       if (this.powerups.length < 2) {
         this.spawnPowerup();
       }
@@ -1598,7 +1672,7 @@ class FractureGame {
       const dy = this.player.y - f.y;
       const dist = Math.hypot(dx, dy);
 
-      if (dist < magnetRange) {
+      if (dist > 0.001 && dist < magnetRange) {
         const pullStrength = magnetActive ? 520 : 180;
         f.x += (dx / dist) * pullStrength * dt;
         f.y += (dy / dist) * pullStrength * dt;
@@ -1826,12 +1900,22 @@ class FractureGame {
     document.getElementById('alert-headline-text').textContent = `PHASE ${newPhase.id}: ${newPhase.name}`;
     document.getElementById('alert-desc-text').textContent = newPhase.subname;
     this.fractureToast.style.display = 'flex';
-    setTimeout(() => {
+    if (this.fractureToastTimer) {
+      clearTimeout(this.fractureToastTimer);
+    }
+    this.fractureToastTimer = setTimeout(() => {
       this.fractureToast.style.display = 'none';
+      this.fractureToastTimer = null;
     }, 3200);
 
     // Clear immediate danger in vicinity of player
     this.hazards = this.hazards.filter(h => {
+      if (h.type === 'laser') {
+        const dist = h.isHorizontal
+          ? Math.abs(this.player.y - h.pos)
+          : Math.abs(this.player.x - h.pos);
+        return dist > 200;
+      }
       const dist = Math.hypot((h.x || 0) - this.player.x, (h.y || 0) - this.player.y);
       return dist > 200;
     });
@@ -1917,15 +2001,28 @@ class FractureGame {
     StorageManager.save(this.data);
 
     // Populate Game Over Modal
-    document.getElementById('gameover-headline').textContent = isNewBest ? 'NEW HIGH SCORE ACHIEVED' : 'FRACTURE COLLAPSE';
-    document.getElementById('gameover-cause').textContent = causeText;
+    const isTimeAttackComplete = causeText === 'TIME LIMIT EXPIRED';
+    const bannerBadge = document.getElementById('gameover-banner-type');
+    if (isTimeAttackComplete) {
+      bannerBadge.textContent = 'TIME ATTACK COMPLETE';
+      bannerBadge.className = 'status-badge victory-badge';
+    } else {
+      bannerBadge.textContent = 'CORE COMPROMISED';
+      bannerBadge.className = 'status-badge gameover-badge';
+    }
+    document.getElementById('gameover-headline').textContent = isNewBest
+      ? 'NEW HIGH SCORE ACHIEVED'
+      : (isTimeAttackComplete ? 'RUN COMPLETE' : 'FRACTURE COLLAPSE');
+    document.getElementById('gameover-cause').textContent = isTimeAttackComplete
+      ? 'You survived the full 90-second sprint.'
+      : causeText;
     document.getElementById('go-score-val').textContent = Math.floor(this.score).toLocaleString();
     document.getElementById('go-new-best').style.display = isNewBest ? 'inline-block' : 'none';
     document.getElementById('go-time-val').textContent = this.formatTime(this.survivalTime);
     document.getElementById('go-fractures-val').textContent = this.fracturesWitnessed;
     document.getElementById('go-fragments-val').textContent = this.fragmentsCollected;
     document.getElementById('go-combo-val').textContent = `${this.peakComboInRun.toFixed(1)}X`;
-    document.getElementById('go-best-val').textContent = Math.max(this.score, prevBest).toLocaleString();
+    document.getElementById('go-best-val').textContent = Math.floor(Math.max(this.score, prevBest)).toLocaleString();
 
     // Unlock alert banner
     const unlockBanner = document.getElementById('go-unlock-banner');
@@ -1941,7 +2038,11 @@ class FractureGame {
       unlockBanner.style.display = 'none';
     }
 
-    setTimeout(() => {
+    if (this.gameOverModalTimer) {
+      clearTimeout(this.gameOverModalTimer);
+    }
+    this.gameOverModalTimer = setTimeout(() => {
+      this.gameOverModalTimer = null;
       if (this.state === 'gameover') {
         this.modalGameover.showModal();
       }

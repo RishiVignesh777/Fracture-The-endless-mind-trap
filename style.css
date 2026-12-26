@@ -444,8 +444,8 @@ html, body {
   font-size: 0.8rem;
   letter-spacing: 0.05em;
   color: rgba(255, 255, 255, 0.5);
-  display: flex !important;
-  flex-direction: row !important;
+  display: flex;
+  flex-direction: row;
   align-items: center;
   white-space: nowrap;
   gap: 8px;
@@ -885,6 +885,9 @@ html, body {
   inset: 0;
   width: 100%;
   height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
   background: rgba(5, 7, 19, 0.85);
   border: none;
   z-index: 100;
@@ -1257,6 +1260,12 @@ html, body {
   background: rgba(255, 42, 75, 0.2);
   color: var(--red-danger);
   border: 1px solid var(--red-danger);
+}
+
+.victory-badge {
+  background: rgba(0, 255, 170, 0.18);
+  color: #00ffaa;
+  border: 1px solid #00ffaa;
 }
 
 .pause-stats-row {
