@@ -5,6 +5,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/Fracture-The-endless-mind-trap/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
